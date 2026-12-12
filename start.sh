@@ -1,5 +1,5 @@
 #!/bin/bash
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.0.1"
 DIR_REMNANODE="/usr/local/remnanode/"
 LANG_FILE="${DIR_REMNANODE}selected_language"
 SOURCE_STAMP_FILE="${DIR_REMNANODE}source"
@@ -389,9 +389,78 @@ check_root() {
     fi
 }
 
-update_remnanode() {
-    echo -e "${COLOR_YELLOW}${LANG[UPDATE_DISABLED]}${COLOR_RESET}"
-    return 0
+version_is_newer() {
+    local current="$1" latest="$2" i current_part latest_part
+    local -a current_parts latest_parts
+
+    IFS='.' read -r -a current_parts <<< "$current"
+    IFS='.' read -r -a latest_parts <<< "$latest"
+
+    for i in 0 1 2; do
+        current_part=$((10#${current_parts[$i]}))
+        latest_part=$((10#${latest_parts[$i]}))
+        if (( latest_part > current_part )); then
+            return 0
+        elif (( latest_part < current_part )); then
+            return 1
+        fi
+    done
+
+    return 1
+}
+
+wait_for_update_check() {
+    if [ -r /dev/tty ]; then
+        IFS= read -r -p " ${LANG[UPDATE_CHECK_PRESS_ENTER]}" _ < /dev/tty
+    fi
+}
+
+check_remnanode_update() {
+    local remote_script remote_version remote_url fetched=false
+    local -a version_sources=(
+        "https://raw.githubusercontent.com/thekhabaroff/remnanode/master/start.sh"
+        "https://cdn.jsdelivr.net/gh/thekhabaroff/remnanode@master/start.sh"
+    )
+    remote_script=$(mktemp) || {
+        echo -e "${COLOR_RED}${LANG[VERSION_CHECK_FAILED]}${COLOR_RESET}"
+        wait_for_update_check
+        return 0
+    }
+
+    for remote_url in "${version_sources[@]}"; do
+        if download_script_file "$remote_url" "$remote_script" \
+            && head -n 1 "$remote_script" | grep -q '^#!/bin/bash$'; then
+            fetched=true
+            break
+        fi
+    done
+
+    if [ "$fetched" != true ]; then
+        rm -f "$remote_script"
+        echo -e "${COLOR_RED}${LANG[VERSION_CHECK_FAILED]}${COLOR_RESET}"
+        wait_for_update_check
+        return 0
+    fi
+
+    remote_version=$(sed -n 's/^SCRIPT_VERSION="\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"$/\1/p' \
+        "$remote_script" | head -n 1)
+    rm -f "$remote_script"
+
+    if [[ ! "$remote_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo -e "${COLOR_RED}${LANG[VERSION_CHECK_FAILED]}${COLOR_RESET}"
+        wait_for_update_check
+        return 0
+    fi
+
+    if version_is_newer "$SCRIPT_VERSION" "$remote_version"; then
+        printf "${COLOR_YELLOW}${LANG[UPDATE_AVAILABLE]}${COLOR_RESET}\n" \
+            "$remote_version" "$SCRIPT_VERSION"
+        echo -e "${COLOR_YELLOW}${LANG[UPDATE_MANUAL_INSTRUCTIONS]}${COLOR_RESET}"
+    else
+        printf "${COLOR_GREEN}${LANG[LATEST_VERSION]}${COLOR_RESET}\n" "$SCRIPT_VERSION"
+    fi
+
+    wait_for_update_check
 }
 
 install_script_if_missing() {
@@ -844,7 +913,7 @@ while true; do
                 node_install
             fi
             ;;
-        1) update_remnanode ;;
+        1) check_remnanode_update ;;
         *) echo -e "${COLOR_YELLOW}${LANG[EXIT]}${COLOR_RESET}"; exit 0 ;;
     esac
 done
