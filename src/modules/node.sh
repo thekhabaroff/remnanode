@@ -268,7 +268,7 @@ xc_compose_valid() {
     ( cd "$dir" && docker compose config -q ) >/dev/null 2>&1
 }
 
-# Add the bind-mount to the RemnaNode service. The installer-generated Compose
+# Add the bind-mount to the Remnanode service. The installer-generated Compose
 # service includes a /dev/shm volume, so the insertion anchors on the first
 # /dev/shm line after the remnanode: marker and reuses its indentation.
 xc_add_mount() {

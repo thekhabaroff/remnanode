@@ -144,8 +144,7 @@ install_node_nginx() {
         printf ' %s' "$(question "${LANG[NODE_SECRET_KEY_PROMPT]}")"
         NODE_SECRET_KEY=""
         while true; do
-            IFS= read -r -s secret_line || { echo; return 1; }
-            echo
+            IFS= read -r secret_line || return 1
             if [ -z "$secret_line" ]; then
                 [ -n "$NODE_SECRET_KEY" ] && break
                 continue
@@ -182,7 +181,7 @@ install_node_nginx() {
     unset NODE_SECRET_KEY
 
     ufw allow 443/tcp comment 'HTTPS' >/dev/null 2>&1 || true
-    ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'RemnaNode' >/dev/null 2>&1 || true
+    ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Remnanode' >/dev/null 2>&1 || true
     ufw reload >/dev/null 2>&1 || true
 }
 
@@ -210,7 +209,7 @@ installation_node() {
     compose_pid=$!
     spinner "$compose_pid" "${LANG[WAITING]}"
     if ! wait "$compose_pid"; then
-        echo -e "${COLOR_RED}Could not start the RemnaNode Compose project.${COLOR_RESET}" >&2
+        echo -e "${COLOR_RED}Could not start the Remnanode Compose project.${COLOR_RESET}" >&2
         return 1
     fi
 
@@ -222,23 +221,49 @@ installation_node() {
         /opt/remnanode/nginx.conf
     rmdir /opt/remnanode/acme-exporter 2>/dev/null || true
 
-    printf "${COLOR_YELLOW}${LANG[NODE_CHECK]}${COLOR_RESET}\n" "$SELFSTEAL_DOMAIN"
+    printf "${COLOR_YELLOW}${LANG[NODE_CHECK]}${COLOR_RESET}\n"
     local max_attempts=20
     local attempt=1
     local delay=15
+    local node_health_status container_id
 
     while [ "$attempt" -le "$max_attempts" ]; do
         printf "${COLOR_YELLOW}${LANG[NODE_ATTEMPT]}${COLOR_RESET}\n" "$attempt" "$max_attempts"
-        if curl -s --fail --max-time 10 "https://${SELFSTEAL_DOMAIN}" | grep -q "html" \
-            && [ -s /opt/remnanode/xray/fullchain.pem ] \
-            && [ -s /opt/remnanode/xray/privkey.key ]; then
+        container_id=$(docker compose -f /opt/remnanode/compose.yaml ps -q remnanode 2>/dev/null | head -n 1)
+        node_health_status="missing"
+        if [ -n "$container_id" ]; then
+            node_health_status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' \
+                "$container_id" 2>/dev/null || echo "unknown")
+        fi
+        if [ "$node_health_status" = "healthy" ]; then
             step_ok "${LANG[NODE_LAUNCHED]}"
+            (cd /opt/remnanode && docker compose -f compose.yaml ps)
+            if [ ! -s /opt/remnanode/xray/fullchain.pem ] || [ ! -s /opt/remnanode/xray/privkey.key ]; then
+                echo -e "${COLOR_YELLOW}${LANG[NODE_ACME_RETRY]}${COLOR_RESET}"
+                if ! docker compose -f /opt/remnanode/compose.yaml exec -T nginx nginx -s reload >/dev/null 2>&1; then
+                    echo -e "${COLOR_YELLOW}${LANG[NODE_ACME_RELOAD_FAIL]}${COLOR_RESET}"
+                fi
+
+                echo -e "${COLOR_YELLOW}${LANG[NODE_ACME_WAIT]}${COLOR_RESET}"
+                local acme_max_attempts=24 acme_attempt=1 acme_delay=5
+                while [ "$acme_attempt" -le "$acme_max_attempts" ]; do
+                    if [ -s /opt/remnanode/xray/fullchain.pem ] && [ -s /opt/remnanode/xray/privkey.key ]; then
+                        step_ok "${LANG[NODE_ACME_READY]}"
+                        return 0
+                    fi
+                    sleep "$acme_delay"
+                    acme_attempt=$((acme_attempt + 1))
+                done
+
+                echo -e "${COLOR_YELLOW}${LANG[NODE_CERT_PENDING]}${COLOR_RESET}"
+            fi
             return 0
         fi
-        printf "${COLOR_RED}${LANG[NODE_UNAVAILABLE]}${COLOR_RESET}\n" "$attempt"
+        printf "${COLOR_RED}${LANG[NODE_UNAVAILABLE]}${COLOR_RESET}\n" "$node_health_status"
         if [ "$attempt" -eq "$max_attempts" ]; then
             printf "${COLOR_RED}${LANG[NODE_NOT_CONNECTED]}${COLOR_RESET}\n" "$max_attempts"
             echo -e "${COLOR_YELLOW}${LANG[CHECK_CONFIG]}${COLOR_RESET}"
+            (cd /opt/remnanode && docker compose -f compose.yaml ps)
             return 1
         fi
         sleep "$delay"

@@ -1,6 +1,6 @@
-# RemnaNode с NGINX ACME TLS-ALPN-01
+# Remnanode с NGINX ACME TLS-ALPN-01
 
-Самостоятельный проект для установки и сопровождения RemnaNode с NGINX ACME. Исходный код публикуется в [thekhabaroff/remnanode](https://github.com/thekhabaroff/remnanode), ветка `master`.
+Самостоятельный проект для установки и сопровождения Remnanode с NGINX ACME. Исходный код публикуется в [thekhabaroff/remnanode](https://github.com/thekhabaroff/remnanode), ветка `master`.
 
 Проект запускает три контейнера: `nginx`, `acme` и `remnanode`. Панель Remnawave здесь не устанавливается. NGINX использует официальный `nginx:latest`, а отдельный `acme` экспортирует выпущенные сертификаты для Xray.
 
@@ -39,12 +39,19 @@ TLS-ALPN-01 выпускает сертификат для конкретног�
 
 ## Установка
 
-Скачайте архив репозитория и запустите установщик из него:
+Архив временно распакуется в отдельный каталог. После завершения установщика каталог удалится, а управляющие файлы Remnanode останутся в `/usr/local/remnanode/`.
 
 ```bash
-curl -fsSL https://github.com/thekhabaroff/remnanode/archive/refs/heads/master.tar.gz | tar -xz
-cd remnanode-master
-sudo bash start.sh
+set -euo pipefail
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+curl -fsSL https://github.com/thekhabaroff/remnanode/archive/refs/heads/master.tar.gz \
+  | tar -xz --strip-components=1 -C "$tmpdir"
+if [ "$(id -u)" -eq 0 ]; then
+  bash "$tmpdir/start.sh"
+else
+  sudo bash "$tmpdir/start.sh"
+fi
 ```
 
 Выберите язык, пункт **Установить ноду**, затем введите:
@@ -82,12 +89,19 @@ sudo bash start.sh
 
 ## Обновление установщика
 
-Автоматическая проверка обновлений отключена. Чтобы обновить установленное меню `rn` и его модули, скачайте свежий архив и запустите установщик из него:
+Автоматическая проверка обновлений отключена. Чтобы обновить установленное меню `rn` и его модули, запустите установщик из временно распакованного архива:
 
 ```bash
-curl -fsSL https://github.com/thekhabaroff/remnanode/archive/refs/heads/master.tar.gz | tar -xz
-cd remnanode-master
-sudo bash start.sh
+set -euo pipefail
+tmpdir="$(mktemp -d)"
+trap 'rm -rf "$tmpdir"' EXIT
+curl -fsSL https://github.com/thekhabaroff/remnanode/archive/refs/heads/master.tar.gz \
+  | tar -xz --strip-components=1 -C "$tmpdir"
+if [ "$(id -u)" -eq 0 ]; then
+  bash "$tmpdir/start.sh"
+else
+  sudo bash "$tmpdir/start.sh"
+fi
 ```
 
 ## Образ NGINX и сертификаты
@@ -96,7 +110,7 @@ sudo bash start.sh
 
 NGINX использует production ACME endpoint Let's Encrypt и `challenge tls-alpn-01`. Модуль хранит данные аккаунта, сертификаты и закрытые ключи в `/var/cache/nginx/acme`; этот путь связан с каталогом сервера `/opt/remnanode/nginx/ssl`. NGINX сам управляет продлением. Certbot, Caddy, HTTP-01, DNS-01 и listener на порту 80 не настраиваются.
 
-`acme/export.js` проверяет домен, срок сертификата и совпадение публичного/закрытого ключа. Затем он записывает обычные файлы `/opt/remnanode/xray/fullchain.pem` и `privkey.key`; контейнер RemnaNode получает каталог только для чтения по пути `/var/lib/remnawave/configs/xray/ssl`. При продлении файлы перезаписываются, предыдущие копии не хранятся. Контейнер `acme` не имеет сети и не получает ACME state на запись; RemnaNode не получает доступ к ACME account key.
+`acme/export.js` проверяет домен, срок сертификата и совпадение публичного/закрытого ключа. Затем он записывает обычные файлы `/opt/remnanode/xray/fullchain.pem` и `privkey.key`; контейнер Remnanode получает каталог только для чтения по пути `/var/lib/remnawave/configs/xray/ssl`. При продлении файлы перезаписываются, предыдущие копии не хранятся. Контейнер `acme` не имеет сети и не получает ACME state на запись; Remnanode не получает доступ к ACME account key.
 
 Для Xray Hysteria2 используйте эти пути в блоке `certificates`:
 
@@ -114,7 +128,7 @@ NGINX использует production ACME endpoint Let's Encrypt и `challenge 
 
 Xray перечитывает файловые сертификаты периодически; при `ocspStapling: 3600` после ACME-продления новый сертификат может появиться в активном TLS контексте с задержкой до часа ([документация Xray](https://github.com/XTLS/Xray-docs-next/blob/main/docs/en/config/transports/tls.md)).
 
-**Для штатной панели Remnawave нужен ещё и mount на стороне панели.** Панель читает файлы `keyFile` и `certificateFile` перед отправкой сертификатов ноде; [официальная инструкция](https://docs.rw/install/remnawave-node/) описывает mount каталога в Panel. Этот проект настраивает только mount в RemnaNode. Если панель находится на другом сервере, ей потребуется отдельная безопасная доставка той же пары сертификат/ключ.
+**Для штатной панели Remnawave нужен ещё и mount на стороне панели.** Панель читает файлы `keyFile` и `certificateFile` перед отправкой сертификатов ноде; [официальная инструкция](https://docs.rw/install/remnawave-node/) описывает mount каталога в Panel. Этот проект настраивает только mount в Remnanode. Если панель находится на другом сервере, ей потребуется отдельная безопасная доставка той же пары сертификат/ключ.
 
 ## Healthcheck и диагностика
 
@@ -134,4 +148,4 @@ docker compose logs -f remnanode
 
 ## Область проекта и атрибуция
 
-Проект развивается как самостоятельный node-only инструмент. Он включает установку RemnaNode, NGINX ACME, загрузку сайтов-заглушек и управление Xray core на ноде. Шаблоны берутся из [thekhabaroff/templates](https://github.com/thekhabaroff/templates); эта коллекция основана на [forestsnet/sni-templates](https://github.com/forestsnet/sni-templates). Применимые лицензионные уведомления находятся в [LICENSE](LICENSE).
+Проект развивается как самостоятельный node-only инструмент. Он включает установку Remnanode, NGINX ACME, загрузку сайтов-заглушек и управление Xray core на ноде. Шаблоны берутся из [thekhabaroff/templates](https://github.com/thekhabaroff/templates); эта коллекция основана на [forestsnet/sni-templates](https://github.com/forestsnet/sni-templates). Применимые лицензионные уведомления находятся в [LICENSE](LICENSE).

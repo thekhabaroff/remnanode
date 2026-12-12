@@ -402,10 +402,10 @@ install_script_if_missing() {
         self_path=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)
     fi
     if [ -z "$self_path" ] || [ ! -f "$self_path" ]; then
-        error "Run this installer from a RemnaNode checkout or its installed copy."
+        error "Run this installer from a Remnanode checkout or its installed copy."
     fi
     if [ ! -d "$source_src" ]; then
-        error "RemnaNode source modules are missing beside the installer."
+        error "Remnanode source modules are missing beside the installer."
     fi
 
     mkdir -p "${DIR_REMNANODE}src/lang" "${DIR_REMNANODE}src/nginx" "${DIR_REMNANODE}src/modules"
@@ -641,13 +641,28 @@ check_domain() {
     local show_warning="${2:-true}"
     local domain_a_ips domain_aaaa_ips server_ipv4 server_ipv6 domain_ip dns_matches=true ip
 
+    resolve_public_dns_records() {
+        local query_domain="$1" record_type="$2" record_pattern="$3"
+        local resolver resolver_answer answers=""
+
+        # Ask public resolvers directly instead of trusting the VPS's local
+        # resolver, which may return a split-horizon or loopback address.
+        for resolver in 1.1.1.1 8.8.8.8; do
+            resolver_answer=$(dig +time=2 +tries=1 +short "@$resolver" "$query_domain" "$record_type" 2>/dev/null \
+                | grep -E "$record_pattern" || true)
+            [ -n "$resolver_answer" ] && answers+="${resolver_answer}"$'\n'
+        done
+
+        printf '%s' "$answers" | awk 'NF' | sort -u
+    }
+
     if [[ "$domain" =~ ^[[:space:]]*$ ]]; then
         echo -e "${COLOR_RED}${LANG[DOMAIN_EMPTY]}${COLOR_RESET}"
         return 2
     fi
 
-    domain_a_ips=$(dig +short A "$domain" | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
-    domain_aaaa_ips=$(dig +short AAAA "$domain" | grep -E '^[0-9A-Fa-f:]+$')
+    domain_a_ips=$(resolve_public_dns_records "$domain" A '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+    domain_aaaa_ips=$(resolve_public_dns_records "$domain" AAAA '^[0-9A-Fa-f:]+$')
     domain_ip=$(printf '%s\n' "$domain_a_ips" | head -n 1)
     server_ipv4=$(curl -fsS -4 --connect-timeout 5 --max-time 10 https://api.ipify.org 2>/dev/null || \
         curl -fsS -4 --connect-timeout 5 --max-time 10 https://ifconfig.me 2>/dev/null || true)
