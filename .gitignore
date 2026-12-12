@@ -1,0 +1,25 @@
+# Local drafts and notes — never meant for the repository
+changelog_draft.md
+*.draft.md
+*.local.md
+
+# Local API snapshots (Remnawave panel OpenAPI spec)
+api-1.yaml
+api-1.json
+.ssh-harness/
+
+# Runtime secrets and ACME account/certificate state
+.env
+*.env
+/compose.yaml
+/acme/
+/acme-state/
+/certs/
+/xray-certs/
+/nginx/ssl/
+/nginx/xray/
+/xray/
+/secrets/
+*.key
+*.pem
+*.crt
