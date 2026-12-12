@@ -1,0 +1,84 @@
+x-common: &common
+  ulimits:
+    nofile:
+      soft: 1048576
+      hard: 1048576
+  restart: always
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 100m
+      max-file: 5
+
+services:
+  nginx:
+    image: nginx:latest
+    container_name: nginx
+    <<: [*common, *logging]
+    network_mode: host
+    command: ["sh", "-c", "rm -f /dev/shm/nginx.sock && exec nginx -g 'daemon off;'"]
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./nginx/ssl:/var/cache/nginx/acme:rw
+      - /dev/shm:/dev/shm:rw
+      - /var/www/html:/var/www/html:ro
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1 && nginx -t && test -S /dev/shm/nginx.sock"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  acme:
+    image: remnawave/node:latest
+    container_name: acme
+    <<: [*common, *logging]
+    network_mode: none
+    user: "101:101"
+    depends_on:
+      nginx:
+        condition: service_started
+    environment:
+      ACME_DOMAIN: "__SELFSTEAL_DOMAIN__"
+    volumes:
+      - ./nginx/ssl:/var/cache/nginx/acme:ro
+      - ./xray:/var/lib/remnawave/configs/xray/ssl:rw
+      - ./acme/export.js:/usr/local/bin/export.js:ro
+    entrypoint: ["node", "/usr/local/bin/export.js"]
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1 && test -r /var/cache/nginx/acme && test -w /var/lib/remnawave/configs/xray/ssl"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  remnanode:
+    image: remnawave/node:latest
+    container_name: remnanode
+    <<: [*common, *logging]
+    network_mode: host
+    depends_on:
+      nginx:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_PORT: "2222"
+      SECRET_KEY: |
+        __NODE_SECRET_KEY__
+    volumes:
+      - /dev/shm:/dev/shm:rw
+      - /var/log/remnanode:/var/log/remnanode
+      - ./xray:/var/lib/remnawave/configs/xray/ssl:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e 'const s=require("node:net").connect(2222,"127.0.0.1",()=>s.end());s.setTimeout(5000,()=>process.exit(1));s.on("error",()=>process.exit(1));'
+          && /command/s6-svstat /run/service/xray | grep -q "^up"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
