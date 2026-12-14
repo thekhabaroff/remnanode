@@ -1,0 +1,70 @@
+x-common: &common
+  ulimits:
+    nofile:
+      soft: 1048576
+      hard: 1048576
+  restart: always
+
+x-logging: &logging
+  logging:
+    driver: json-file
+    options:
+      max-size: 100m
+      max-file: 5
+
+services:
+  caddy:
+    image: caddy:2
+    container_name: caddy
+    <<: [*common, *logging]
+    network_mode: host
+    entrypoint: ["/bin/sh", "/etc/caddy/entrypoint.sh"]
+    environment:
+      ACME_DOMAIN: "__SELFSTEAL_DOMAIN__"
+      XDG_DATA_HOME: /data
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/entrypoint.sh:/etc/caddy/entrypoint.sh:ro
+      - ./caddy/data:/data:rw
+      - /dev/shm:/dev/shm:rw
+      - /var/www/html:/var/www/html:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          caddy validate --config /tmp/caddy.json
+          && test -S /dev/shm/nginx.sock
+          && test -s "/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/$${ACME_DOMAIN}/$${ACME_DOMAIN}.crt"
+          && test -s "/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/$${ACME_DOMAIN}/$${ACME_DOMAIN}.key"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 5m
+
+  remnanode:
+    image: remnawave/node:latest
+    container_name: remnanode
+    <<: [*common, *logging]
+    network_mode: host
+    depends_on:
+      caddy:
+        condition: service_healthy
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_PORT: "2222"
+      SECRET_KEY: __NODE_SECRET_KEY__
+    volumes:
+      - /dev/shm:/dev/shm:rw
+      - /var/log/remnanode:/var/log/remnanode
+      - ./caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/__SELFSTEAL_DOMAIN__:/var/lib/remnawave/configs/xray/ssl:ro
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          node -e 'const s=require("node:net").connect(2222,"127.0.0.1",()=>s.end());s.setTimeout(5000,()=>process.exit(1));s.on("error",()=>process.exit(1));'
+          && /command/s6-svstat /run/service/xray | grep -q "^up"
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

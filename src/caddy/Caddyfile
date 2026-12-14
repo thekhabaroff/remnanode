@@ -1,0 +1,24 @@
+{
+	auto_https disable_redirects
+
+	servers {
+		listener_wrappers {
+			proxy_protocol
+			tls
+		}
+	}
+}
+
+{$ACME_DOMAIN} {
+	bind unix//dev/shm/nginx.sock
+	root * /var/www/html
+	file_server
+	header X-Robots-Tag "noindex, nofollow, noarchive, nosnippet, noimageindex"
+
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_http_challenge
+		}
+	}
+}

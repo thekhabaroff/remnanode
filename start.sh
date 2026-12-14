@@ -1,5 +1,5 @@
 #!/bin/bash
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.0.5"
 DIR_REMNANODE="/usr/local/remnanode/"
 LANG_FILE="${DIR_REMNANODE}selected_language"
 SOURCE_STAMP_FILE="${DIR_REMNANODE}source"
@@ -296,28 +296,24 @@ show_arrow_menu() {
 }
 
 reading_yn() {
-    # Every yes/no question shows the (y/n) hint; strings that already carry
-    # it (older wording) are passed through untouched.
-    local q="$1"
-    case "$q" in
-        *"(y/n)"*) ;;
-        *) q="$q (y/n)" ;;
-    esac
-    printf ' %s' "$(question "$q")"
-    read_yn "$2"
+    read_yn "$2" "$1"
 }
 
 read_yn() {
-    local __var="$1" __ans
-    while true; do
-        read -r __ans || { printf -v "$__var" 'n'; echo; return 1; }
-        __ans="${__ans//[[:space:]]/}"
-        case "${__ans,,}" in
-            y|yes|д|да) printf -v "$__var" 'y'; return 0 ;;
-            n|no|н|нет) printf -v "$__var" 'n'; return 1 ;;
-            *) echo -e "${COLOR_RED}${LANG[INVALID_YN]}${COLOR_RESET}" ;;
-        esac
+    local __var="$1" __question="${2:-}" __choice
+
+    __question="${__question% (y/n)*}"
+    __question="${__question%:}"
+    while [[ "$__question" == *" " ]]; do
+        __question="${__question% }"
     done
+
+    show_arrow_menu "$__question" "${LANG[NO]}" "${LANG[YES]}"
+    __choice=$?
+    case "$__choice" in
+        1) printf -v "$__var" 'y'; return 0 ;;
+        *) printf -v "$__var" 'n'; return 1 ;;
+    esac
 }
 
 step_do() {
@@ -477,14 +473,14 @@ install_script_if_missing() {
         error "Remnanode source modules are missing beside the installer."
     fi
 
-    mkdir -p "${DIR_REMNANODE}src/lang" "${DIR_REMNANODE}src/nginx" "${DIR_REMNANODE}src/modules"
+    mkdir -p "${DIR_REMNANODE}src/lang" "${DIR_REMNANODE}src/caddy" "${DIR_REMNANODE}src/modules"
     if [ "$self_path" != "$install_script" ]; then
         cp -f "$self_path" "${install_script}.new" && mv -f "${install_script}.new" "$install_script"
         chmod 755 "$install_script"
     fi
 
     local rel src dst
-    for rel in lang/en.sh lang/ru.sh nginx/install.sh runtime/compose.yaml runtime/nginx/nginx.conf runtime/acme/export.js modules/templates.sh modules/node.sh; do
+    for rel in lang/en.sh lang/ru.sh caddy/install.sh caddy/Caddyfile caddy/compose.yaml caddy/entrypoint.sh modules/templates.sh modules/node.sh; do
         src="${source_src}/${rel}"
         dst="${DIR_REMNANODE}src/${rel}"
         [ -f "$src" ] || continue
@@ -703,7 +699,7 @@ install_packages() {
 }
 
 # Verify that the selfsteal hostname resolves directly to this node before
-# NGINX requests a TLS-ALPN-01 certificate. DNS API automation is intentionally
+# Caddy requests a TLS-ALPN-01 certificate. DNS API automation is intentionally
 # omitted: the record must be configured manually and must not be proxied.
 check_domain() {
     local domain="$1"
@@ -774,7 +770,7 @@ check_domain() {
 load_module() {
     local module_name="$1" module_type="${2:-modules}" module_file source_root
     case "${module_type}/${module_name}" in
-        nginx/install|modules/templates|modules/node) ;;
+        caddy/install|modules/templates|modules/node) ;;
         *)
             printf "${COLOR_RED}${LANG[MODULE_DISABLED]}${COLOR_RESET}\n" "${module_type}/${module_name}"
             return 1
@@ -791,7 +787,7 @@ load_module() {
     source "$module_file"
 }
 
-load_install_module() { load_module "install" "nginx"; }
+load_install_module() { load_module "install" "caddy"; }
 load_templates_module() { load_module "templates" "modules"; }
 load_node_module() { load_module "node" "modules"; }
 
