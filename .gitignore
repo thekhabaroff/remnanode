@@ -12,13 +12,7 @@ api-1.json
 .env
 *.env
 /compose.yaml
-/acme/
-/acme-state/
-/certs/
-/xray-certs/
-/nginx/ssl/
-/nginx/xray/
-/xray/
+/caddy/data/
 /secrets/
 *.key
 *.pem
