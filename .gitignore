@@ -1,4 +1,5 @@
 # Local drafts and notes — never meant for the repository
+.DS_Store
 changelog_draft.md
 *.draft.md
 *.local.md
