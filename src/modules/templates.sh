@@ -175,7 +175,7 @@ randomhtml_apply() {
     local source_path="${1:-$RandomHTML}"
     local dest="${2:-/var/www/html}"
     local display_name="${3:-${TEMPLATE_DISPLAY_NAME:-$source_path}}"
-    local stage backup
+    local stage backup state_dir webroot_state snapshot_tmp size_kb avail_kb need_kb avail_mb need_mb
 
     if [ ! -d "$source_path" ]; then
         randomhtml_fail "${LANG[UNPACK_ERROR]}: $source_path"
@@ -195,6 +195,56 @@ randomhtml_apply() {
         randomhtml_fail "${LANG[UNPACK_ERROR]}"
         return 1
     }
+
+    if [ "$dest" = /var/www/html ]; then
+        state_dir="${DIR_REMNANODE:-/usr/local/remnanode/}uninstall-state"
+        webroot_state="$state_dir/webroot-before-state"
+        if [ ! -f "$webroot_state" ]; then
+            (umask 077; mkdir -p "$state_dir") || {
+                rm -rf -- "$stage" "$backup"
+                randomhtml_fail "${LANG[UNPACK_ERROR]}"
+                return 1
+            }
+            chmod 700 "$state_dir" || {
+                rm -rf -- "$stage" "$backup"
+                randomhtml_fail "${LANG[UNPACK_ERROR]}"
+                return 1
+            }
+            if [ -e "$dest" ]; then
+                size_kb=$(du -sk "$dest" 2>/dev/null | awk '{print $1}')
+                avail_kb=$(df -kP "$state_dir" 2>/dev/null | awk 'NR==2 {print $4}')
+                if [[ "$size_kb" =~ ^[0-9]+$ && "$avail_kb" =~ ^[0-9]+$ ]]; then
+                    need_kb=$((size_kb + size_kb / 10 + 10240))
+                    if [ "$avail_kb" -lt "$need_kb" ]; then
+                        avail_mb=$((avail_kb / 1024))
+                        need_mb=$((need_kb / 1024))
+                        rm -rf -- "$stage" "$backup"
+                        echo -e "${COLOR_RED}$(printf "${LANG[SITE_NO_SPACE]}" "$state_dir" "${avail_mb}M" "${need_mb}M")${COLOR_RESET}"
+                        return 1
+                    fi
+                fi
+                snapshot_tmp="$state_dir/webroot.before.tmp.$$"
+                if [ -e "$state_dir/webroot.before" ]; then
+                    rm -rf -- "$stage" "$backup"
+                    randomhtml_fail "${LANG[UNPACK_ERROR]}"
+                    return 1
+                fi
+                cp -a -- "$dest" "$snapshot_tmp" || {
+                    rm -rf -- "$snapshot_tmp" "$stage" "$backup"
+                    randomhtml_fail "${LANG[UNPACK_ERROR]}"
+                    return 1
+                }
+                mv -T -- "$snapshot_tmp" "$state_dir/webroot.before" || {
+                    rm -rf -- "$snapshot_tmp" "$stage" "$backup"
+                    randomhtml_fail "${LANG[UNPACK_ERROR]}"
+                    return 1
+                }
+                printf 'present\n' > "$webroot_state"
+            else
+                printf 'absent\n' > "$webroot_state"
+            fi
+        fi
+    fi
 
     mkdir -p "$dest/" || {
         rm -rf -- "$stage" "$backup"

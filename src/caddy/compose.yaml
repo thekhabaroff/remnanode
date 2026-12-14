@@ -25,7 +25,7 @@ services:
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - ./caddy/entrypoint.sh:/etc/caddy/entrypoint.sh:ro
-      - ./caddy/data:/data:rw
+      - ./caddy/data:/data/caddy:rw
       - /dev/shm:/dev/shm:rw
       - /var/www/html:/var/www/html:ro
     healthcheck:
@@ -57,7 +57,7 @@ services:
     volumes:
       - /dev/shm:/dev/shm:rw
       - /var/log/remnanode:/var/log/remnanode
-      - ./caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/__SELFSTEAL_DOMAIN__:/var/lib/remnawave/configs/xray/ssl:ro
+      - ./caddy/data/certificates/acme-v02.api.letsencrypt.org-directory/__SELFSTEAL_DOMAIN__:/var/lib/remnawave/configs/xray/ssl:ro
     healthcheck:
       test:
         - CMD-SHELL

@@ -1,9 +1,10 @@
 #!/bin/bash
-SCRIPT_VERSION="1.0.5"
+SCRIPT_VERSION="1.0.6"
 DIR_REMNANODE="/usr/local/remnanode/"
 LANG_FILE="${DIR_REMNANODE}selected_language"
 SOURCE_STAMP_FILE="${DIR_REMNANODE}source"
 SOURCE_STAMP="$SCRIPT_VERSION"
+INSTALL_STATE_DIR="${DIR_REMNANODE}uninstall-state"
 
 LOCAL_SRC_DIR=""
 if [ -n "${BASH_SOURCE[0]}" ]; then
@@ -127,13 +128,15 @@ configure_docker_registry_mirrors() {
     mkdir -p /etc/docker
 
     if [ ! -s "$daemon_json" ]; then
-        printf '{\n  "log-driver": "local",\n  "registry-mirrors": %s\n}\n' "$mirrors" > "$daemon_json"
+        host_state_capture "docker-daemon" "$daemon_json"
+        (umask 077; printf '{\n  "log-driver": "local",\n  "registry-mirrors": %s\n}\n' "$mirrors" > "$daemon_json")
     elif jq -e 'has("registry-mirrors")' "$daemon_json" >/dev/null 2>&1; then
         return 0
     elif jq empty "$daemon_json" 2>/dev/null; then
-        jq --argjson m "$mirrors" '.["registry-mirrors"] = $m |
+        host_state_capture "docker-daemon" "$daemon_json"
+        (umask 077; jq --argjson m "$mirrors" '.["registry-mirrors"] = $m |
             if has("log-driver") then . else .["log-driver"] = "local" end' \
-            "$daemon_json" > "${daemon_json}.tmp" 2>/dev/null \
+            "$daemon_json" > "${daemon_json}.tmp" 2>/dev/null) \
             && mv "${daemon_json}.tmp" "$daemon_json" \
             || {
                 rm -f "${daemon_json}.tmp"
@@ -145,8 +148,312 @@ configure_docker_registry_mirrors() {
         return 0
     fi
 
+    host_state_mark_after "docker-daemon" "$daemon_json"
     echo -e "${COLOR_GREEN}${LANG[DOCKER_MIRRORS_APPLIED]}${COLOR_RESET}"
     systemctl restart docker >/dev/null 2>&1
+}
+
+host_state_capture() {
+    local name="$1" path="$2" base="${INSTALL_STATE_DIR}/files"
+    [ -f "$base/${name}.before-state" ] && return 0
+
+    (umask 077; mkdir -p "$base") || return 1
+    chmod 700 "$INSTALL_STATE_DIR" "$base" || return 1
+    if [ -e "$path" ]; then
+        cp -a -- "$path" "$base/${name}.before" || return 1
+        printf 'present\n' > "$base/${name}.before-state"
+    else
+        printf 'absent\n' > "$base/${name}.before-state"
+    fi
+}
+
+host_state_mark_after() {
+    local name="$1" path="$2" base="${INSTALL_STATE_DIR}/files"
+    (umask 077; mkdir -p "$base") || return 1
+    chmod 700 "$INSTALL_STATE_DIR" "$base" || return 1
+    rm -f -- "$base/${name}.after" "$base/${name}.after-state"
+    if [ -e "$path" ]; then
+        cp -a -- "$path" "$base/${name}.after" || return 1
+        printf 'present\n' > "$base/${name}.after-state"
+    else
+        printf 'absent\n' > "$base/${name}.after-state"
+    fi
+}
+
+host_state_restore() {
+    local name="$1" path="$2" base="${INSTALL_STATE_DIR}/files"
+    local before_state after_state
+    [ -f "$base/${name}.before-state" ] || return 0
+    [ -f "$base/${name}.after-state" ] || return 0
+    before_state=$(cat "$base/${name}.before-state")
+    after_state=$(cat "$base/${name}.after-state")
+
+    if [ "$after_state" = present ]; then
+        if [ ! -f "$path" ] || ! cmp -s -- "$path" "$base/${name}.after"; then
+            echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_HOST_FILE_CHANGED]}${COLOR_RESET}" "$path" >&2
+            return 1
+        fi
+    elif [ -e "$path" ]; then
+        echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_HOST_FILE_CHANGED]}${COLOR_RESET}" "$path" >&2
+        return 1
+    fi
+
+    if [ "$before_state" = present ]; then
+        mkdir -p "$(dirname -- "$path")" || return 1
+        cp -a -- "$base/${name}.before" "$path"
+    else
+        rm -f -- "$path"
+    fi
+}
+
+ufw_rule_exists() {
+    local port="$1" source="$2"
+    ufw status 2>/dev/null | awk -v port="$port" -v source="$source" \
+        '$1 == port && $2 == "ALLOW" && $3 == source { found=1 } END { exit !found }'
+}
+
+capture_host_install_state() {
+    local state_file="${INSTALL_STATE_DIR}/baseline-ready"
+    local spec name path
+    [ -f "$state_file" ] && return 0
+    [ -f "${DIR_REMNANODE}install_packages" ] && return 0
+
+    (umask 077; mkdir -p "$INSTALL_STATE_DIR") || return 1
+    chmod 700 "$INSTALL_STATE_DIR" || return 1
+    for spec in \
+        'apt-lock|/etc/apt/apt.conf.d/99remnawave-lock-wait' \
+        'docker-daemon|/etc/docker/daemon.json' \
+        'sysctl-bbr|/etc/sysctl.d/99-remnanode-bbr.conf' \
+        'sysctl-conf|/etc/sysctl.conf' \
+        'unattended|/etc/apt/apt.conf.d/50unattended-upgrades' \
+        'auto-upgrades|/etc/apt/apt.conf.d/20auto-upgrades'; do
+        IFS='|' read -r name path <<< "$spec"
+        host_state_capture "$name" "$path" || return 1
+    done
+    if ufw status 2>/dev/null | grep -q '^Status: active'; then
+        printf 'active\n' > "${INSTALL_STATE_DIR}/ufw-before"
+    else
+        printf 'inactive\n' > "${INSTALL_STATE_DIR}/ufw-before"
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        printf 'present\n' > "${INSTALL_STATE_DIR}/docker-before"
+    else
+        printf 'absent\n' > "${INSTALL_STATE_DIR}/docker-before"
+    fi
+    if [ -d /etc/docker ]; then
+        printf 'present\n' > "${INSTALL_STATE_DIR}/docker-config-dir-before"
+    else
+        printf 'absent\n' > "${INSTALL_STATE_DIR}/docker-config-dir-before"
+    fi
+    if systemctl is-active --quiet docker 2>/dev/null; then
+        printf 'active\n' > "${INSTALL_STATE_DIR}/docker-active-before"
+    else
+        printf 'inactive\n' > "${INSTALL_STATE_DIR}/docker-active-before"
+    fi
+    if systemctl is-enabled --quiet docker 2>/dev/null; then
+        printf 'enabled\n' > "${INSTALL_STATE_DIR}/docker-enabled-before"
+    else
+        printf 'disabled\n' > "${INSTALL_STATE_DIR}/docker-enabled-before"
+    fi
+    : > "$state_file"
+}
+
+mark_host_install_state_after() {
+    local spec name path
+    for spec in \
+        'apt-lock|/etc/apt/apt.conf.d/99remnawave-lock-wait' \
+        'docker-daemon|/etc/docker/daemon.json' \
+        'sysctl-bbr|/etc/sysctl.d/99-remnanode-bbr.conf' \
+        'sysctl-conf|/etc/sysctl.conf' \
+        'unattended|/etc/apt/apt.conf.d/50unattended-upgrades' \
+        'auto-upgrades|/etc/apt/apt.conf.d/20auto-upgrades'; do
+        IFS='|' read -r name path <<< "$spec"
+        host_state_mark_after "$name" "$path" || return 1
+    done
+}
+
+restore_host_install_state() {
+    local spec name path warning=false daemon_config_changed=false daemon_config_restored=true
+    local daemon_before_state daemon_after_state
+    if [ -f "${INSTALL_STATE_DIR}/files/docker-daemon.before-state" ] && \
+       [ -f "${INSTALL_STATE_DIR}/files/docker-daemon.after-state" ]; then
+        daemon_before_state=$(cat "${INSTALL_STATE_DIR}/files/docker-daemon.before-state")
+        daemon_after_state=$(cat "${INSTALL_STATE_DIR}/files/docker-daemon.after-state")
+        if [ "$daemon_before_state" != "$daemon_after_state" ] || \
+           { [ "$daemon_before_state" = present ] && ! cmp -s "${INSTALL_STATE_DIR}/files/docker-daemon.before" "${INSTALL_STATE_DIR}/files/docker-daemon.after"; }; then
+            daemon_config_changed=true
+        fi
+    fi
+    for spec in \
+        'apt-lock|/etc/apt/apt.conf.d/99remnawave-lock-wait' \
+        'docker-daemon|/etc/docker/daemon.json' \
+        'sysctl-bbr|/etc/sysctl.d/99-remnanode-bbr.conf' \
+        'sysctl-conf|/etc/sysctl.conf' \
+        'unattended|/etc/apt/apt.conf.d/50unattended-upgrades' \
+        'auto-upgrades|/etc/apt/apt.conf.d/20auto-upgrades'; do
+        IFS='|' read -r name path <<< "$spec"
+        if ! host_state_restore "$name" "$path"; then
+            warning=true
+            [ "$name" != docker-daemon ] || daemon_config_restored=false
+        fi
+    done
+    host_state_restore "bashrc" /etc/bash.bashrc || warning=true
+
+    if [ -f "${INSTALL_STATE_DIR}/ufw-before" ] && \
+       [ "$(cat "${INSTALL_STATE_DIR}/ufw-before")" = inactive ] && \
+       command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        remove_recorded_ufw_rules || warning=true
+        ufw --force disable >/dev/null 2>&1 || warning=true
+    else
+        remove_recorded_ufw_rules || warning=true
+    fi
+
+    if [ -f "${INSTALL_STATE_DIR}/baseline-ready" ]; then
+        sysctl --system >/dev/null 2>&1 || warning=true
+    else
+        rm -f /etc/apt/apt.conf.d/99remnawave-lock-wait /etc/sysctl.d/99-remnanode-bbr.conf
+        sed -i '/^net\.core\.default_qdisc = fq$/d;/^net\.ipv4\.tcp_congestion_control = bbr$/d' /etc/sysctl.conf 2>/dev/null || true
+        sed -i '/^Unattended-Upgrade::Mail "root";$/d' /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null || true
+        if [ -s /etc/docker/daemon.json ] && command -v jq >/dev/null 2>&1 && \
+           jq -e '."registry-mirrors" == ["https://mirror.gcr.io/", "https://dockerhub.timeweb.cloud"]' /etc/docker/daemon.json >/dev/null 2>&1; then
+            local daemon_tmp="/etc/docker/daemon.json.remnanode-cleanup"
+            if (umask 077; jq 'del(."registry-mirrors") | if length == 1 and .["log-driver"] == "local" then del(."log-driver") else . end' /etc/docker/daemon.json > "$daemon_tmp" 2>/dev/null); then
+                if jq -e 'length == 0' "$daemon_tmp" >/dev/null 2>&1; then
+                    rm -f /etc/docker/daemon.json
+                else
+                    mv -f "$daemon_tmp" /etc/docker/daemon.json
+                fi
+                daemon_config_changed=true
+            else
+                rm -f "$daemon_tmp"
+                warning=true
+            fi
+        fi
+        if [ -f "${INSTALL_STATE_DIR}/docker-config-dir-before" ] && \
+           [ "$(cat "${INSTALL_STATE_DIR}/docker-config-dir-before")" = absent ] && \
+           [ -d /etc/docker ] && [ -z "$(find /etc/docker -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)" ]; then
+            rmdir /etc/docker 2>/dev/null || true
+        fi
+        sysctl --system >/dev/null 2>&1 || warning=true
+        remove_legacy_remnanode_ufw_rules || warning=true
+    fi
+
+    if [ "$daemon_config_changed" = true ] && [ "$daemon_config_restored" = true ] && command -v docker >/dev/null 2>&1; then
+        if [ -n "$(docker ps -q 2>/dev/null)" ]; then
+            echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_DOCKER_CONFIG_RESTART]}${COLOR_RESET}" >&2
+        else
+            systemctl restart docker >/dev/null 2>&1 || warning=true
+        fi
+    fi
+
+    if [ "$warning" = true ]; then
+        echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_HOST_WARNING]}${COLOR_RESET}" >&2
+    fi
+}
+
+restore_docker_service_state() {
+    local active_before enabled_before active_now enabled_now failed=false
+    command -v docker >/dev/null 2>&1 || return 0
+    [ -f "${INSTALL_STATE_DIR}/docker-active-before" ] || return 0
+    active_before=$(cat "${INSTALL_STATE_DIR}/docker-active-before")
+    enabled_before=$(cat "${INSTALL_STATE_DIR}/docker-enabled-before" 2>/dev/null || echo disabled)
+    if systemctl is-active --quiet docker 2>/dev/null; then active_now=active; else active_now=inactive; fi
+    if systemctl is-enabled --quiet docker 2>/dev/null; then enabled_now=enabled; else enabled_now=disabled; fi
+    [ "$active_before" != "$active_now" ] || [ "$enabled_before" != "$enabled_now" ] || return 0
+    if [ -n "$(docker ps -q 2>/dev/null)" ]; then
+        echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_DOCKER_RUNNING]}${COLOR_RESET}" >&2
+        return 0
+    fi
+
+    if [ "$active_before" = inactive ]; then
+        systemctl stop docker >/dev/null 2>&1 || failed=true
+    fi
+    if [ "$enabled_before" = disabled ]; then
+        systemctl disable docker >/dev/null 2>&1 || failed=true
+    fi
+    [ "$failed" = false ] || echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_HOST_WARNING]}${COLOR_RESET}" >&2
+}
+
+remove_recorded_ufw_rules() {
+    local port source comment rule_number failed=false
+    local rules_file="${INSTALL_STATE_DIR}/ufw-added-rules"
+    local -a rule_numbers=()
+    [ -f "$rules_file" ] || return 0
+    while IFS='|' read -r port source comment; do
+        [ -n "$port" ] || continue
+        if [ -n "$comment" ]; then
+            mapfile -t rule_numbers < <(ufw status numbered 2>/dev/null | awk \
+                -v wanted_port="$port" -v wanted_source="$source" -v wanted_comment="$comment" '
+                index($0, "# " wanted_comment) {
+                    line=$0
+                    sub(/#.*/, "", line)
+                    number=line
+                    sub(/^[[:space:]]*\[/, "", number)
+                    sub(/\].*$/, "", number)
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", number)
+                    sub(/^[[:space:]]*\[[[:space:]]*[0-9]+\][[:space:]]*/, "", line)
+                    count=split(line, fields, /[[:space:]]+/)
+                    if (fields[1] != wanted_port) next
+                    source_found=0
+                    for (i=1; i<=count; i++) if (fields[i] == wanted_source) source_found=1
+                    if (source_found && number ~ /^[0-9]+$/) print number
+                }' | sort -rn)
+            for rule_number in "${rule_numbers[@]}"; do
+                ufw --force delete "$rule_number" >/dev/null 2>&1 || failed=true
+            done
+        else
+            # Compatibility with state written by an earlier development build.
+            if [ "$source" = Anywhere ]; then
+                ufw_rule_exists "$port" "$source" || continue
+                ufw --force delete allow "$port" >/dev/null 2>&1 || failed=true
+            else
+                ufw_rule_exists "$port" "$source" || continue
+                ufw --force delete allow from "$source" to any port "${port%%/*}" proto tcp >/dev/null 2>&1 || failed=true
+            fi
+        fi
+    done < "$rules_file"
+    if ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw reload >/dev/null 2>&1 || failed=true
+    fi
+    [ "$failed" = false ]
+}
+
+remove_legacy_remnanode_ufw_rules() {
+    local rule_number failed=false
+    local -a rule_numbers=()
+    command -v ufw >/dev/null 2>&1 || return 0
+    mapfile -t rule_numbers < <(ufw status numbered 2>/dev/null \
+        | awk '/# Remnanode([[:space:]]|$)/ || (/443\/tcp/ && /# HTTPS([[:space:]]|$)/) {
+            number=$0
+            sub(/^[[:space:]]*\[/, "", number)
+            sub(/\].*$/, "", number)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", number)
+            if (number ~ /^[0-9]+$/) print number
+        }' \
+        | sort -rn)
+    for rule_number in "${rule_numbers[@]}"; do
+        ufw --force delete "$rule_number" >/dev/null 2>&1 || failed=true
+    done
+    if ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw reload >/dev/null 2>&1 || failed=true
+    fi
+    [ "$failed" = false ]
+}
+
+allow_ufw_rule() {
+    local port="$1" source="$2" comment="$3" command_status=0
+
+    if ufw_rule_exists "$port" "$source"; then
+        return 0
+    fi
+    mkdir -p "$INSTALL_STATE_DIR" || return 1
+    if [ "$source" = "Anywhere" ]; then
+        ufw allow "$port" comment "$comment" >/dev/null 2>&1 || command_status=$?
+    else
+        ufw allow from "$source" to any port "${port%%/*}" proto tcp comment "$comment" >/dev/null 2>&1 || command_status=$?
+    fi
+    [ "$command_status" -eq 0 ] || return "$command_status"
+    printf '%s|%s|%s\n' "$port" "$source" "$comment" >> "${INSTALL_STATE_DIR}/ufw-added-rules"
 }
 
 load_language() {
@@ -356,7 +663,7 @@ allow_ssh_ports() {
     [ -z "$ssh_ports" ] && ssh_ports=22
 
     for port in $ssh_ports; do
-        ufw allow "$port/tcp" comment 'SSH' >/dev/null 2>&1 || ok=false
+        allow_ufw_rule "$port/tcp" Anywhere SSH || ok=false
     done
 
     [ "$ok" = true ]
@@ -501,6 +808,7 @@ install_script_if_missing() {
     if [ "$rn_ready" = true ]; then
         local bashrc_file="/etc/bash.bashrc"
         local alias_line="alias rn='remnanode'"
+        host_state_capture "bashrc" "$bashrc_file" || return 1
         if [ ! -f "$bashrc_file" ]; then
             touch "$bashrc_file"
             chmod 644 "$bashrc_file"
@@ -512,6 +820,7 @@ install_script_if_missing() {
             echo "$alias_line" >> "$bashrc_file"
             printf "${COLOR_GREEN}${LANG[ALIAS_ADDED]}${COLOR_RESET}\n" "$bashrc_file"
         fi
+        host_state_mark_after "bashrc" "$bashrc_file" || return 1
     fi
 }
 
@@ -546,8 +855,10 @@ spinner() {
 # own apt calls cannot reach the nested apt invocations inside get.docker.com.
 # A global apt.conf.d entry makes every apt on the box wait for the lock.
 configure_apt_lock_wait() {
-    mkdir -p /etc/apt/apt.conf.d 2>/dev/null || return 0
+    mkdir -p /etc/apt/apt.conf.d 2>/dev/null || return 1
+    host_state_capture "apt-lock" /etc/apt/apt.conf.d/99remnawave-lock-wait || return 1
     printf '# remnanode: apt waits out the dpkg lock (fresh-boot unattended-upgrades)\nDPkg::Lock::Timeout "300";\n' > /etc/apt/apt.conf.d/99remnawave-lock-wait 2>/dev/null || true
+    host_state_mark_after "apt-lock" /etc/apt/apt.conf.d/99remnawave-lock-wait
 }
 
 # Wait out the dpkg lock: patiently for up to 2 minutes, then a graceful
@@ -583,7 +894,14 @@ wait_for_dpkg_lock() {
 install_packages() {
     echo -e "${COLOR_YELLOW}${LANG[INSTALL_PACKAGES]}${COLOR_RESET}"
 
-    configure_apt_lock_wait
+    if ! capture_host_install_state; then
+        echo -e "${COLOR_RED}${LANG[HOST_STATE_CAPTURE_FAILED]}${COLOR_RESET}" >&2
+        return 1
+    fi
+    configure_apt_lock_wait || {
+        echo -e "${COLOR_RED}${LANG[HOST_STATE_CAPTURE_FAILED]}${COLOR_RESET}" >&2
+        return 1
+    }
     wait_for_dpkg_lock
 
     if ! apt-get -o DPkg::Lock::Timeout=300 update -y; then
@@ -669,6 +987,8 @@ install_packages() {
     # below keeps our keys out of sysctl.conf, so nothing overrides it.
     local bbr_sysctl_conf="/etc/sysctl.d/99-remnanode-bbr.conf"
     mkdir -p /etc/sysctl.d
+    host_state_capture "sysctl-bbr" "$bbr_sysctl_conf" || return 1
+    host_state_capture "sysctl-conf" /etc/sysctl.conf || return 1
     {
         echo "net.core.default_qdisc = fq"
         echo "net.ipv4.tcp_congestion_control = bbr"
@@ -677,20 +997,31 @@ install_packages() {
     # the drop-in stays the single source of truth.
     sed -i '/^net\.core\.default_qdisc = fq$/d;/^net\.ipv4\.tcp_congestion_control = bbr$/d' /etc/sysctl.conf 2>/dev/null
     sysctl -p "$bbr_sysctl_conf" >/dev/null
+    host_state_mark_after "sysctl-bbr" "$bbr_sysctl_conf" || return 1
+    host_state_mark_after "sysctl-conf" /etc/sysctl.conf || return 1
 
     # UFW
-    if ! allow_ssh_ports || ! ufw allow 443/tcp comment 'HTTPS' || ! ufw --force enable; then
+    if ! allow_ssh_ports || ! allow_ufw_rule 443/tcp Anywhere 'Remnanode HTTPS' || ! ufw --force enable; then
         echo -e "${COLOR_RED}${LANG[ERROR_CONFIGURE_UFW]}${COLOR_RESET}" >&2
         return 1
     fi
 
     # Unattended-upgrades
+    host_state_capture "unattended" /etc/apt/apt.conf.d/50unattended-upgrades || return 1
+    host_state_capture "auto-upgrades" /etc/apt/apt.conf.d/20auto-upgrades || return 1
     if ! grep -q 'Unattended-Upgrade::Mail' /etc/apt/apt.conf.d/50unattended-upgrades 2>/dev/null; then
         echo 'Unattended-Upgrade::Mail "root";' >> /etc/apt/apt.conf.d/50unattended-upgrades
     fi
     echo unattended-upgrades unattended-upgrades/enable_auto_updates boolean true | debconf-set-selections
     if ! dpkg-reconfigure -f noninteractive unattended-upgrades || ! systemctl restart unattended-upgrades; then
         echo -e "${COLOR_YELLOW}${LANG[UPGRADES_CONFIG_WARN]}${COLOR_RESET}" >&2
+    fi
+    if ! host_state_mark_after "unattended" /etc/apt/apt.conf.d/50unattended-upgrades || \
+       ! host_state_mark_after "auto-upgrades" /etc/apt/apt.conf.d/20auto-upgrades; then
+        echo -e "${COLOR_YELLOW}${LANG[HOST_STATE_CAPTURE_FAILED]}${COLOR_RESET}" >&2
+    fi
+    if ! mark_host_install_state_after; then
+        echo -e "${COLOR_YELLOW}${LANG[HOST_STATE_CAPTURE_FAILED]}${COLOR_RESET}" >&2
     fi
 
     touch "${DIR_REMNANODE}install_packages"
@@ -831,10 +1162,61 @@ node_compose_file() {
     return 1
 }
 
-node_remove() {
-    local compose_file="$1" confirm
+node_installation_needs_resume() {
+    local compose_file="$1" domain cert_dir caddy_state node_state
+    domain=$(sed -n 's/^[[:space:]]*ACME_DOMAIN:[[:space:]]*"\([^"]*\)".*/\1/p' "$compose_file" | head -n 1)
+    [[ "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || return 1
 
-    if ! reading_yn "${LANG[NODE_REMOVE_CONFIRM]}" confirm; then
+    cert_dir="/opt/remnanode/caddy/data/certificates/acme-v02.api.letsencrypt.org-directory/$domain"
+    if [ ! -s "$cert_dir/$domain.crt" ] || [ ! -s "$cert_dir/$domain.key" ]; then
+        return 0
+    fi
+    caddy_state=$(docker inspect --format '{{.State.Status}}' caddy 2>/dev/null || true)
+    [ "$caddy_state" = running ] || return 0
+    node_state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' remnanode 2>/dev/null || true)
+    [ "$node_state" = healthy ] || return 0
+    return 1
+}
+
+other_container_uses_webroot() {
+    local container_id
+    command -v docker >/dev/null 2>&1 || return 1
+    while IFS= read -r container_id; do
+        [ -n "$container_id" ] || continue
+        docker inspect --format '{{.Name}} {{range .Mounts}}{{.Source}} {{end}}' "$container_id" 2>/dev/null \
+            | awk '$1 != "/caddy" && $1 != "/remnanode" && index($0, "/var/www/html") { found=1 } END { exit !found }' \
+            && return 0
+    done < <(docker ps -aq)
+    return 1
+}
+
+restore_webroot_state() {
+    local state_file="${INSTALL_STATE_DIR}/webroot-before-state"
+    local webroot_state=""
+    if mountpoint -q /var/www/html 2>/dev/null; then
+        echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_WEBROOT_IN_USE]}${COLOR_RESET}" >&2
+        return 0
+    fi
+    if other_container_uses_webroot; then
+        echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_WEBROOT_IN_USE]}${COLOR_RESET}" >&2
+        return 0
+    fi
+
+    rm -rf -- /var/www/html || return 1
+    [ -f "$state_file" ] && webroot_state=$(cat "$state_file")
+    if [ "$webroot_state" = present ] || { [ -z "$webroot_state" ] && [ -d "${INSTALL_STATE_DIR}/webroot.before" ]; }; then
+        cp -a -- "${INSTALL_STATE_DIR}/webroot.before" /var/www/html || return 1
+    fi
+    find /var/www -maxdepth 1 -mindepth 1 -type d \
+        \( -name 'html.remnanode-stage.*' -o -name 'html.remnanode-backup.*' \) \
+        -exec rm -rf -- {} + 2>/dev/null || true
+}
+
+node_remove() {
+    local compose_file="$1"
+
+    show_arrow_menu "${LANG[NODE_REMOVE_CONFIRM]}" "${LANG[NO]}" "${LANG[YES]}"
+    if [ "$?" -ne 1 ]; then
         return 0
     fi
 
@@ -843,8 +1225,38 @@ node_remove() {
         return 1
     fi
 
+    if ! restore_webroot_state; then
+        echo -e "${COLOR_RED}${LANG[NODE_REMOVE_WEBROOT_FAILED]}${COLOR_RESET}" >&2
+        return 1
+    fi
+
+    restore_host_install_state
+    rm -rf -- /var/log/remnanode
+    find /opt -maxdepth 1 -mindepth 1 -type d \
+        \( -name 'remnanode-template.*' -o -name 'site-clone-*' \) \
+        -exec rm -rf -- {} + 2>/dev/null || true
+
     if ! rm -rf -- /opt/remnanode; then
         echo -e "${COLOR_RED}${LANG[NODE_REMOVE_DELETE_FAILED]}${COLOR_RESET}" >&2
+        return 1
+    fi
+
+    local image image_remains=false
+    for image in caddy:2 remnawave/node:latest; do
+        docker image rm "$image" >/dev/null 2>&1 || true
+        docker image inspect "$image" >/dev/null 2>&1 && image_remains=true
+    done
+    [ "$image_remains" = false ] || echo -e "${COLOR_YELLOW}${LANG[NODE_REMOVE_SHARED_IMAGE_WARNING]}${COLOR_RESET}" >&2
+    restore_docker_service_state
+
+    local rn_target remnanode_target
+    rn_target=$(readlink -f /usr/local/bin/rn 2>/dev/null || true)
+    remnanode_target=$(readlink -f /usr/local/bin/remnanode 2>/dev/null || true)
+    [ "$rn_target" = "${DIR_REMNANODE}remnanode" ] && rm -f /usr/local/bin/rn
+    [ "$remnanode_target" = "${DIR_REMNANODE}remnanode" ] && rm -f /usr/local/bin/remnanode
+    sed -i "\\|^alias rn='remnanode'$|d" /etc/bash.bashrc 2>/dev/null || true
+    if ! rm -rf -- "$DIR_REMNANODE"; then
+        echo -e "${COLOR_RED}${LANG[NODE_REMOVE_MANAGER_FAILED]}${COLOR_RESET}" >&2
         return 1
     fi
 
@@ -852,37 +1264,54 @@ node_remove() {
 }
 
 node_manage() {
-    local option title compose_file
+    local option title compose_file action
+    local -a menu_items actions
     compose_file=$(node_compose_file) || {
         echo -e "${COLOR_YELLOW}${LANG[NODE_MENU_NOT_INSTALLED]}${COLOR_RESET}"
         return 0
     }
 
     title="${LANG[NODE_MENU_MANAGE]}"
-    show_arrow_menu "$title" \
-        "${LANG[NODE_MENU_STATUS]}" \
-        "${LANG[NODE_MENU_RESTART]}" \
-        "${LANG[NODE_MENU_LOGS]}" \
-        "${LANG[NODE_MENU_XRAY]}" \
-        "${LANG[NODE_MENU_TEMPLATES]}" \
-        "${LANG[NODE_MENU_REMOVE]}" \
-        "${LANG[EXIT]}"
+    menu_items=(
+        "${LANG[NODE_MENU_STATUS]}"
+        "${LANG[NODE_MENU_RESTART]}"
+        "${LANG[NODE_MENU_LOGS]}"
+        "${LANG[NODE_MENU_XRAY]}"
+        "${LANG[NODE_MENU_TEMPLATES]}"
+    )
+    actions=(status restart logs xray templates)
+    if node_installation_needs_resume "$compose_file"; then
+        menu_items+=("${LANG[NODE_MENU_RESUME]}")
+        actions+=(resume)
+    fi
+    menu_items+=("${LANG[NODE_MENU_REMOVE]}" "${LANG[EXIT]}")
+    actions+=(remove back)
+    show_arrow_menu "$title" "${menu_items[@]}"
     option=$?
-    case "$option" in
-        0) (cd /opt/remnanode && docker compose -f "$compose_file" ps) ;;
-        1) (cd /opt/remnanode && docker compose -f "$compose_file" restart) ;;
-        2) (cd /opt/remnanode && docker compose -f "$compose_file" logs -f --tail=100) ;;
-        3)
+    action="${actions[$option]:-back}"
+    case "$action" in
+        status) (cd /opt/remnanode && docker compose -f "$compose_file" ps) ;;
+        restart) (cd /opt/remnanode && docker compose -f "$compose_file" restart) ;;
+        logs) (cd /opt/remnanode && docker compose -f "$compose_file" logs -f --tail=100) ;;
+        xray)
             if load_node_module; then
                 manage_xray_core
             fi
             ;;
-        4)
+        templates)
             if load_templates_module; then
                 manage_selfsteal_templates
             fi
             ;;
-        5) node_remove "$compose_file" ;;
+        resume)
+            if load_install_module; then
+                resume_node_installation "$compose_file"
+            fi
+            ;;
+        remove)
+            node_remove "$compose_file"
+            [ -d "$DIR_REMNANODE" ] || exit 0
+            ;;
         *) return 0 ;;
     esac
 }

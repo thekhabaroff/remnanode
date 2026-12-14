@@ -95,11 +95,35 @@ install_node_caddy() {
     chmod 755 "$caddy_entrypoint"
     unset NODE_SECRET_KEY SECRET_KEY_YAML
 
-    ufw allow 443/tcp comment 'HTTPS' >/dev/null 2>&1 || true
-    ufw allow from "$PANEL_IP" to any port 2222 proto tcp comment 'Remnanode' >/dev/null 2>&1 || true
-    ufw reload >/dev/null 2>&1 || true
+    configure_node_firewall "$PANEL_IP"
 
     randomhtml || return 1
+
+    start_node_after_certificate "$SELFSTEAL_DOMAIN"
+}
+
+configure_node_firewall() {
+    local panel_ip="$1"
+    local -a failed_rules=()
+
+    if ! command -v ufw >/dev/null 2>&1; then
+        failed_rules+=("UFW")
+    else
+        allow_ufw_rule 443/tcp Anywhere 'Remnanode HTTPS' || failed_rules+=("443/tcp")
+        allow_ufw_rule 2222/tcp "$panel_ip" Remnanode || failed_rules+=("2222/tcp from $panel_ip")
+        ufw reload >/dev/null 2>&1 || failed_rules+=("UFW reload")
+    fi
+
+    if (( ${#failed_rules[@]} > 0 )); then
+        printf "${COLOR_RED}${LANG[NODE_FIREWALL_WARNING]}${COLOR_RESET}\n" "${failed_rules[*]}"
+    fi
+}
+
+start_node_after_certificate() {
+    local domain="$1"
+    local cert_dir="/opt/remnanode/caddy/data/certificates/acme-v02.api.letsencrypt.org-directory/$domain"
+    local cert_file="$cert_dir/$domain.crt" key_file="$cert_dir/$domain.key"
+    local attempt max_attempts=90 caddy_state node_state
 
     echo -e "${COLOR_YELLOW}${LANG[NODE_CADDY_START]}${COLOR_RESET}"
     if ! (cd /opt/remnanode && docker compose up -d caddy); then
@@ -108,12 +132,7 @@ install_node_caddy() {
         return 1
     fi
 
-    cert_dir="/opt/remnanode/caddy/data/caddy/certificates/acme-v02.api.letsencrypt.org-directory/$SELFSTEAL_DOMAIN"
-    cert_file="$cert_dir/$SELFSTEAL_DOMAIN.crt"
-    key_file="$cert_dir/$SELFSTEAL_DOMAIN.key"
-    printf "${COLOR_YELLOW}${LANG[NODE_CERT_WAIT]}${COLOR_RESET}\n" "$SELFSTEAL_DOMAIN"
-
-    local attempt max_attempts=90 caddy_state
+    printf "${COLOR_YELLOW}${LANG[NODE_CERT_WAIT]}${COLOR_RESET}\n" "$domain"
     for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         if [ -s "$cert_file" ] && [ -s "$key_file" ]; then
             break
@@ -138,14 +157,13 @@ install_node_caddy() {
     echo -e "${COLOR_GREEN}${LANG[NODE_CERT_READY]}${COLOR_RESET}"
 
     echo -e "${COLOR_YELLOW}${LANG[STARTING_NODE]}${COLOR_RESET}"
-    if ! (cd /opt/remnanode && docker compose up -d); then
+    if ! (cd /opt/remnanode && docker compose up -d remnanode); then
         echo -e "${COLOR_RED}${LANG[NODE_START_FAILED]}${COLOR_RESET}"
         (cd /opt/remnanode && docker compose logs --tail=100 caddy remnanode)
         return 1
     fi
 
     printf "${COLOR_YELLOW}${LANG[NODE_CHECK]}${COLOR_RESET}\n"
-    local node_state
     max_attempts=20
     for ((attempt = 1; attempt <= max_attempts; attempt++)); do
         node_state=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' remnanode 2>/dev/null || true)
@@ -164,6 +182,22 @@ install_node_caddy() {
     echo -e "${COLOR_YELLOW}${LANG[CHECK_CONFIG]}${COLOR_RESET}"
     (cd /opt/remnanode && docker compose logs --tail=100 caddy remnanode)
     return 1
+}
+
+resume_node_installation() {
+    local compose_file="${1:-/opt/remnanode/compose.yaml}" domain
+
+    [ -s "$compose_file" ] || {
+        echo -e "${COLOR_RED}${LANG[NODE_RESUME_CONFIG_MISSING]}${COLOR_RESET}"
+        return 1
+    }
+    domain=$(sed -n 's/^[[:space:]]*ACME_DOMAIN:[[:space:]]*"\([^"]*\)".*/\1/p' "$compose_file" | head -n 1)
+    if [[ ! "$domain" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]]; then
+        echo -e "${COLOR_RED}${LANG[NODE_RESUME_CONFIG_MISSING]}${COLOR_RESET}"
+        return 1
+    fi
+
+    start_node_after_certificate "$domain"
 }
 
 installation_node() {
